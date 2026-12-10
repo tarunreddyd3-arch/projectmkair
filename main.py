@@ -2064,3 +2064,173 @@ def learn_v2():
 # the options are OpenAQ (free API key, aggregates CPCB and other stations) or
 # the CPCB/data.gov.in feeds (free key, more setup). Station data would replace
 # fetch_current_many() for the map points; the rest of the code stays the same.
+# ==================== 新增功能：主题切换 + 7天历史图表 + Web Push ====================
+import os, json, sqlite3
+from pathlib import Path
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel
+from datetime import datetime
+
+# ---------- 1. Chart.js 本地缓存 ----------
+CHART_JS_PATH = Path(_file_).parent.parent / "chart.umd.min.js"
+
+@app.get("/chart.umd.min.js")
+async def serve_chart_js():
+    # 如果本地没有，就从 CDN 下载并保存，然后返回
+    if not CHART_JS_PATH.exists():
+        import httpx
+        url = "https://cdn.jsdelivr.net/npm/chart.js@4.5.0/dist/chart.umd.min.js"
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+                CHART_JS_PATH.write_bytes(resp.content)
+        except Exception as e:
+            return HTMLResponse(f"// Failed to download Chart.js: {e}", status_code=500)
+    return FileResponse(CHART_JS_PATH, media_type="application/javascript")
+
+
+# ---------- 2. 7天历史数据接口（真实数据）----------
+@app.get("/api/history")
+async def api_history(lat: float = 12.8957, lon: float = 77.4365):
+    import httpx
+    url = "https://air-quality-api.open-meteo.com/v1/air-quality"
+    params = {
+        "latitude": lat, "longitude": lon,
+        "hourly": "european_aqi,pm2_5,pm10",
+        "past_days": 7, "timezone": "Asia/Kolkata",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            r = await client.get(url, params=params)
+            r.raise_for_status()
+            data = r.json()
+        h = data.get("hourly", {})
+        return {"error": False,
+                "time": h.get("time", []),
+                "aqi": h.get("european_aqi", []),
+                "pm25": h.get("pm2_5", []),
+                "pm10": h.get("pm10", [])}
+    except Exception as e:
+        return {"error": True, "message": str(e), "time": [], "aqi": [], "pm25": [], "pm10": []}
+
+
+# ---------- 3. Web Push（真实消息推送）----------
+# 注意：需要先 pip install pywebpush
+# 并把 VAPID_PRIVATE_KEY / VAPID_PUBLIC_KEY 加到 .env
+VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "")
+VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "")
+VAPID_CLAIMS = {"sub": "mailto:your@email.com"}  # 改成你的邮箱
+
+# 如果 .env 里没有 VAPID 密钥，生成一次并打印到终端
+if not VAPID_PRIVATE_KEY or not VAPID_PUBLIC_KEY:
+    try:
+        from py_vapid import Vapid
+        v = Vapid(); v.generate_keys()
+        VAPID_PRIVATE_KEY = v.private_key_pem.decode()
+        VAPID_PUBLIC_KEY = v.public_key_pem.decode()
+        print("\n" + "=" * 70)
+        print("把你的 VAPID 密钥复制到 .env 文件中：")
+        print(f"VAPID_PRIVATE_KEY={VAPID_PRIVATE_KEY}")
+        print(f"VAPID_PUBLIC_KEY={VAPID_PUBLIC_KEY}")
+        print("=" * 70 + "\n")
+    except ImportError:
+        print("请先运行: pip install pywebpush")
+
+PUSH_DB = Path(_file_).parent.parent / "database" / "push_subs.db"
+PUSH_DB.parent.mkdir(exist_ok=True)
+
+def init_push_db():
+    conn = sqlite3.connect(PUSH_DB)
+    conn.execute("""CREATE TABLE IF NOT EXISTS subs (
+        endpoint TEXT PRIMARY KEY, keys_json TEXT, created_at TEXT)""")
+    conn.commit(); conn.close()
+init_push_db()
+
+class PushSub(BaseModel):
+    endpoint: str
+    keys: dict
+
+@app.get("/api/vapid-public-key")
+def get_vapid_key():
+    return {"publicKey": VAPID_PUBLIC_KEY}
+
+@app.post("/api/subscribe")
+def subscribe(sub: PushSub):
+    conn = sqlite3.connect(PUSH_DB)
+    conn.execute("INSERT OR REPLACE INTO subs VALUES (?,?,?)",
+                 (sub.endpoint, json.dumps(sub.keys), datetime.now().isoformat()))
+    conn.commit(); conn.close()
+    return {"ok": True}
+
+def send_push_to_all(title, body):
+    conn = sqlite3.connect(PUSH_DB)
+    rows = conn.execute("SELECT endpoint, keys_json FROM subs").fetchall()
+    conn.close()
+    if not rows:
+        return {"sent": 0, "failed": 0}
+    try:
+        from pywebpush import webpush, WebPushException
+    except ImportError:
+        return {"error": "pip install pywebpush"}
+    sent = failed = 0
+    for ep, kj in rows:
+        try:
+            webpush(
+                subscription_info={"endpoint": ep, "keys": json.loads(kj)},
+                data=json.dumps({"title": title, "body": body}),
+                vapid_private_key=VAPID_PRIVATE_KEY,
+                vapid_claims=VAPID_CLAIMS
+            )
+            sent += 1
+        except Exception:
+            failed += 1
+    return {"sent": sent, "failed": failed}
+
+@app.get("/api/test-push")
+def test_push():
+    return send_push_to_all("AQI Alert Test", "If you see this, push is working.")
+
+# ---------- 4. 根据 AQI 生成分级消息（10~1000）----------
+def aqi_message(aqi):
+    if aqi <= 20:
+        return ("Air quality good", f"AQI is {aqi}. Normal outdoor activities are fine.")
+    elif aqi <= 40:
+        return ("Air quality fair", f"AQI is {aqi}. Sensitive groups should reduce long outdoor exertion.")
+    elif aqi <= 60:
+        return ("Air quality moderate", f"AQI is {aqi}. Consider wearing a mask outdoors; sensitive groups limit activity.")
+    elif aqi <= 80:
+        return ("Air quality poor", f"AQI is {aqi}. Wear N95 mask, reduce outdoor time, keep windows closed.")
+    elif aqi <= 100:
+        return ("Air quality very poor", f"AQI is {aqi}. Avoid outdoor activity, wear N95 if going out, use air purifier.")
+    else:
+        return ("Air quality hazardous", f"AQI is {aqi}. Stay indoors, close doors/windows, wear N95 if going out.")
+
+# ---------- 5. Service Worker 动态生成（不占地方）----------
+@app.get("/sw.js")
+def serve_sw():
+    sw_code = """
+self.addEventListener('push', function(e) {
+    const data = e.data ? e.data.json() : {};
+    e.waitUntil(self.registration.showNotification(
+        data.title || 'AQI Alert',
+        { body: data.body || 'Check your dashboard.' }
+    ));
+});
+"""
+    return HTMLResponse(sw_code, media_type="application/javascript")
+
+
+# ---------- 6. 暗色主题 CSS 注入（仅当你的 HTML 里还没有）----------
+THEME_CSS = """
+:root {
+    --bg-body: #eef2f7; --bg-card: #ffffff;
+    --text-main: #1f2d3d; --text-muted: #667; --border: #d0d8e3;
+}
+[data-theme="dark"] {
+    --bg-body: #0f172a; --bg-card: #1e293b;
+    --text-main: #f1f5f9; --text-muted: #94a3b8; --border: #334155;
+}
+body { background: var(--bg-body) !important; color: var(--text-main) !important; transition: 0.3s; }
+.card, .metric, .suggestion { background: var(--bg-card) !important; color: var(--text-main) !important; }
+"""
