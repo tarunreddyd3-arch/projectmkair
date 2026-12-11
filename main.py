@@ -2064,173 +2064,476 @@ def learn_v2():
 # the options are OpenAQ (free API key, aggregates CPCB and other stations) or
 # the CPCB/data.gov.in feeds (free key, more setup). Station data would replace
 # fetch_current_many() for the map points; the rest of the code stays the same.
-# ==================== 新增功能：主题切换 + 7天历史图表 + Web Push ====================
-import os, json, sqlite3
-from pathlib import Path
-from fastapi.responses import FileResponse, HTMLResponse
-from pydantic import BaseModel
-from datetime import datetime
 
-# ---------- 1. Chart.js 本地缓存 ----------
-CHART_JS_PATH = Path(_file_).parent.parent / "chart.umd.min.js"
+# =============================================================================
+# PART 7: DARK / LIGHT MODE  (PASTE THIS AT THE VERY BOTTOM OF main.py, ONCE)
+# =============================================================================
+# - A "Dark mode" / "Light mode" button appears in the nav bar on every page.
+# - The first visit follows the phone/computer setting; after that the choice is
+#   remembered in the browser.
+# - Nothing above this block needs to change. It adds CSS and wraps page().
 
-@app.get("/chart.umd.min.js")
-async def serve_chart_js():
-    # 如果本地没有，就从 CDN 下载并保存，然后返回
-    if not CHART_JS_PATH.exists():
-        import httpx
-        url = "https://cdn.jsdelivr.net/npm/chart.js@4.5.0/dist/chart.umd.min.js"
-        try:
-            async with httpx.AsyncClient(timeout=30) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                CHART_JS_PATH.write_bytes(resp.content)
-        except Exception as e:
-            return HTMLResponse(f"// Failed to download Chart.js: {e}", status_code=500)
-    return FileResponse(CHART_JS_PATH, media_type="application/javascript")
+THEME_BUTTON = ('<button type="button" class="theme-btn" onclick="toggleTheme()" '
+                'aria-label="Switch between light and dark mode"></button>')
+
+# Runs inside <head> so the right theme is set before the page is drawn (no flash).
+THEME_HEAD_SCRIPT = """<script>
+(function () {
+  var t = null;
+  try { t = localStorage.getItem("theme"); } catch (e) {}
+  if (t !== "dark" && t !== "light") {
+    t = (window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+  }
+  document.documentElement.setAttribute("data-theme", t);
+  window.toggleTheme = function () {
+    var next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    try { localStorage.setItem("theme", next); } catch (e) {}
+  };
+})();
+</script>"""
+
+BASE_CSS += """
+  /* ---------- theme button (the label shows the mode you will switch TO) ---------- */
+  .theme-btn { margin-left:auto; margin-right:12px; background:transparent; color:#fff;
+               border:1px solid rgba(255,255,255,.6); border-radius:6px; padding:6px 12px;
+               font:inherit; font-size:.9rem; font-weight:600; cursor:pointer; }
+  .theme-btn::after { content:"Dark mode"; }
+  [data-theme="dark"] .theme-btn::after { content:"Light mode"; }
+
+  /* ---------- dark theme ---------- */
+  [data-theme="dark"] { color-scheme: dark; }
+  [data-theme="dark"] body { background:#0b1622; color:#e6eef7; }
+  [data-theme="dark"] .aq-nav { background:#12365f; }
+  [data-theme="dark"] .card, [data-theme="dark"] .note { background:#16273a; border-color:#2a3d52; }
+  [data-theme="dark"] .card h2 { color:#8cc4ff; }
+  [data-theme="dark"] main a, [data-theme="dark"] footer a { color:#8cc4ff; }
+  [data-theme="dark"] .hint, [data-theme="dark"] .count, [data-theme="dark"] .small-note,
+  [data-theme="dark"] footer, [data-theme="dark"] .pollutants span { color:#9fb3c8; }
+  [data-theme="dark"] input[type=text], [data-theme="dark"] input[type=email],
+  [data-theme="dark"] input[type=tel], [data-theme="dark"] textarea,
+  [data-theme="dark"] select { background:#0f1d2b; color:#e6eef7; border-color:#3a5470; }
+  [data-theme="dark"] pre, [data-theme="dark"] .msg-example { background:#0f1d2b; border-color:#2a3d52; color:#e6eef7; }
+  [data-theme="dark"] button { background:#2b6cb0; }
+  [data-theme="dark"] button.secondary, [data-theme="dark"] .tabs button
+        { background:#16273a; color:#8cc4ff; border:1px solid #3a6ea8; }
+  [data-theme="dark"] .tabs button.on { background:#2b6cb0; color:#fff; }
+  [data-theme="dark"] th { background:#0f1d2b; color:#e6eef7; border-bottom-color:#2a3d52; }
+  [data-theme="dark"] td { color:#e6eef7; }
+  [data-theme="dark"] tr.c0 td { background:#1c4a33; } [data-theme="dark"] tr.c1 td { background:#5a4b12; }
+  [data-theme="dark"] tr.c2 td { background:#5c3a12; } [data-theme="dark"] tr.c3 td { background:#5c1f1b; }
+  [data-theme="dark"] tr.c4 td { background:#43224f; } [data-theme="dark"] tr.c5 td { background:#4d1822; }
+  [data-theme="dark"] .scroll, [data-theme="dark"] #map { border-color:#2a3d52; }
+  [data-theme="dark"] .chart text { fill:#9fb3c8; }
+  [data-theme="dark"] .chart line { stroke:#2a3d52; }
+  /* Dark map: flip the light map tiles (markers and popups are not affected) */
+  [data-theme="dark"] .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.95) contrast(.9); }
+"""
+
+# Wrap page() so every page gets the head script and the toggle button.
+# (Other functions call page() by name when a page is requested, so they pick this up.)
+_page_without_theme = page
 
 
-# ---------- 2. 7天历史数据接口（真实数据）----------
-@app.get("/api/history")
-async def api_history(lat: float = 12.8957, lon: float = 77.4365):
-    import httpx
-    url = "https://air-quality-api.open-meteo.com/v1/air-quality"
-    params = {
-        "latitude": lat, "longitude": lon,
-        "hourly": "european_aqi,pm2_5,pm10",
-        "past_days": 7, "timezone": "Asia/Kolkata",
-    }
+def page(title: str, active: str, body_html: str, footer_text: str = "") -> str:
+    out = _page_without_theme(title, active, body_html, footer_text)
+    out = out.replace("</head>", THEME_HEAD_SCRIPT + "</head>", 1)
+    out = out.replace('<input type="checkbox" id="aq-toggle"', THEME_BUTTON + '<input type="checkbox" id="aq-toggle"', 1)
+    return out
+# =============================================================================
+# PART 8: BROWSER NOTIFICATIONS  (PASTE AT THE VERY BOTTOM OF main.py, ONCE)
+# =============================================================================
+# The website itself sends the alert. The visitor taps "Turn on notifications",
+# their browser asks permission, and later a notification pops up on their phone
+# or computer, like any normal website. No Telegram, no phone number, no account.
+#
+# NEEDS (set these in Render > Environment, see generate_vapid_keys.py):
+#   VAPID_PRIVATE_KEY, VAPID_PUBLIC_KEY, VAPID_EMAIL (like mailto:you@gmail.com)
+#   plus the CRON_KEY and BASE_URL you already set.
+# And add  pywebpush  to requirements.txt.
+#
+# This block must come AFTER Part 6 (it uses db_run, PLACES, build_alert_message...).
+
+import json
+from urllib.parse import urlparse
+
+VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY") or ""
+VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY") or ""
+VAPID_EMAIL = os.getenv("VAPID_EMAIL") or "mailto:admin@example.com"
+
+# Remove the old /alerts page and the old cron route. New versions are below.
+# (The old cron FUNCTION still exists and is called by the new one.)
+app.router.routes[:] = [r for r in app.router.routes
+                        if getattr(r, "path", None) not in ("/alerts", "/cron/check-alerts")]
+
+NAV_ITEMS[:] = [(href, "Alerts" if key == "alerts" else label, key) for href, label, key in NAV_ITEMS]
+
+
+# -----------------------------------------------------------------------------
+# 8.1  DATABASE
+# -----------------------------------------------------------------------------
+@app.on_event("startup")
+def init_push_table() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    db_run(
+        """
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            endpoint      TEXT NOT NULL UNIQUE,   -- the browser's private delivery address
+            p256dh        TEXT NOT NULL,          -- encryption keys from the browser
+            auth          TEXT NOT NULL,
+            place_name    TEXT NOT NULL,
+            latitude      REAL NOT NULL,
+            longitude     REAL NOT NULL,
+            threshold     INTEGER NOT NULL,       -- alert when AQI >= this
+            active        INTEGER NOT NULL DEFAULT 1,
+            last_state    TEXT NOT NULL DEFAULT 'below',
+            last_alert_at TEXT,
+            created_at    TEXT NOT NULL
+        )
+        """
+    )
+
+
+# -----------------------------------------------------------------------------
+# 8.2  SENDING A PUSH
+# -----------------------------------------------------------------------------
+# Safety: we only send to the real push services of the big browsers. Without this
+# check, someone could save a fake "endpoint" pointing at a private address and
+# make our server call it.
+PUSH_HOSTS = (".googleapis.com", ".push.services.mozilla.com", ".push.apple.com", ".notify.windows.com")
+
+
+def push_endpoint_ok(endpoint: str) -> bool:
+    if not endpoint or len(endpoint) > 2048:
+        return False
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            r = await client.get(url, params=params)
-            r.raise_for_status()
-            data = r.json()
-        h = data.get("hourly", {})
-        return {"error": False,
-                "time": h.get("time", []),
-                "aqi": h.get("european_aqi", []),
-                "pm25": h.get("pm2_5", []),
-                "pm10": h.get("pm10", [])}
-    except Exception as e:
-        return {"error": True, "message": str(e), "time": [], "aqi": [], "pm25": [], "pm10": []}
+        parsed = urlparse(endpoint)
+    except ValueError:
+        return False
+    host = parsed.hostname or ""
+    return parsed.scheme == "https" and any(host.endswith(suffix) for suffix in PUSH_HOSTS)
 
 
-# ---------- 3. Web Push（真实消息推送）----------
-# 注意：需要先 pip install pywebpush
-# 并把 VAPID_PRIVATE_KEY / VAPID_PUBLIC_KEY 加到 .env
-VAPID_PRIVATE_KEY = os.getenv("VAPID_PRIVATE_KEY", "")
-VAPID_PUBLIC_KEY = os.getenv("VAPID_PUBLIC_KEY", "")
-VAPID_CLAIMS = {"sub": "mailto:your@email.com"}  # 改成你的邮箱
-
-# 如果 .env 里没有 VAPID 密钥，生成一次并打印到终端
-if not VAPID_PRIVATE_KEY or not VAPID_PUBLIC_KEY:
-    try:
-        from py_vapid import Vapid
-        v = Vapid(); v.generate_keys()
-        VAPID_PRIVATE_KEY = v.private_key_pem.decode()
-        VAPID_PUBLIC_KEY = v.public_key_pem.decode()
-        print("\n" + "=" * 70)
-        print("把你的 VAPID 密钥复制到 .env 文件中：")
-        print(f"VAPID_PRIVATE_KEY={VAPID_PRIVATE_KEY}")
-        print(f"VAPID_PUBLIC_KEY={VAPID_PUBLIC_KEY}")
-        print("=" * 70 + "\n")
-    except ImportError:
-        print("请先运行: pip install pywebpush")
-
-PUSH_DB = Path(_file_).parent.parent / "database" / "push_subs.db"
-PUSH_DB.parent.mkdir(exist_ok=True)
-
-def init_push_db():
-    conn = sqlite3.connect(PUSH_DB)
-    conn.execute("""CREATE TABLE IF NOT EXISTS subs (
-        endpoint TEXT PRIMARY KEY, keys_json TEXT, created_at TEXT)""")
-    conn.commit(); conn.close()
-init_push_db()
-
-class PushSub(BaseModel):
-    endpoint: str
-    keys: dict
-
-@app.get("/api/vapid-public-key")
-def get_vapid_key():
-    return {"publicKey": VAPID_PUBLIC_KEY}
-
-@app.post("/api/subscribe")
-def subscribe(sub: PushSub):
-    conn = sqlite3.connect(PUSH_DB)
-    conn.execute("INSERT OR REPLACE INTO subs VALUES (?,?,?)",
-                 (sub.endpoint, json.dumps(sub.keys), datetime.now().isoformat()))
-    conn.commit(); conn.close()
-    return {"ok": True}
-
-def send_push_to_all(title, body):
-    conn = sqlite3.connect(PUSH_DB)
-    rows = conn.execute("SELECT endpoint, keys_json FROM subs").fetchall()
-    conn.close()
-    if not rows:
-        return {"sent": 0, "failed": 0}
+def _send_push_blocking(endpoint: str, p256dh: str, auth: str, payload: dict) -> str:
+    """Runs in a worker thread (pywebpush is not async). Returns 'ok', 'gone' or 'error'."""
     try:
         from pywebpush import webpush, WebPushException
     except ImportError:
-        return {"error": "pip install pywebpush"}
-    sent = failed = 0
-    for ep, kj in rows:
-        try:
-            webpush(
-                subscription_info={"endpoint": ep, "keys": json.loads(kj)},
-                data=json.dumps({"title": title, "body": body}),
-                vapid_private_key=VAPID_PRIVATE_KEY,
-                vapid_claims=VAPID_CLAIMS
-            )
-            sent += 1
-        except Exception:
-            failed += 1
-    return {"sent": sent, "failed": failed}
+        print("pywebpush is not installed. Add it to requirements.txt.")
+        return "error"
+    try:
+        webpush(
+            subscription_info={"endpoint": endpoint, "keys": {"p256dh": p256dh, "auth": auth}},
+            data=json.dumps(payload),
+            vapid_private_key=VAPID_PRIVATE_KEY,
+            vapid_claims={"sub": VAPID_EMAIL},        # a fresh dict every time (the library edits it)
+            ttl=3600,                                   # drop the message if the phone is off for 1 hour
+        )
+        return "ok"
+    except WebPushException as error:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        print("Push failed:", status, str(error)[:200])
+        return "gone" if status in (404, 410) else "error"   # 404/410 = user removed permission
+    except Exception as error:
+        print("Push failed:", error)
+        return "error"
 
-@app.get("/api/test-push")
-def test_push():
-    return send_push_to_all("AQI Alert Test", "If you see this, push is working.")
 
-# ---------- 4. 根据 AQI 生成分级消息（10~1000）----------
-def aqi_message(aqi):
-    if aqi <= 20:
-        return ("Air quality good", f"AQI is {aqi}. Normal outdoor activities are fine.")
-    elif aqi <= 40:
-        return ("Air quality fair", f"AQI is {aqi}. Sensitive groups should reduce long outdoor exertion.")
-    elif aqi <= 60:
-        return ("Air quality moderate", f"AQI is {aqi}. Consider wearing a mask outdoors; sensitive groups limit activity.")
-    elif aqi <= 80:
-        return ("Air quality poor", f"AQI is {aqi}. Wear N95 mask, reduce outdoor time, keep windows closed.")
-    elif aqi <= 100:
-        return ("Air quality very poor", f"AQI is {aqi}. Avoid outdoor activity, wear N95 if going out, use air purifier.")
-    else:
-        return ("Air quality hazardous", f"AQI is {aqi}. Stay indoors, close doors/windows, wear N95 if going out.")
+async def send_push(endpoint: str, p256dh: str, auth: str, title: str, body: str) -> str:
+    payload = {"title": title, "body": body, "url": BASE_URL or "/"}
+    return await asyncio.to_thread(_send_push_blocking, endpoint, p256dh, auth, payload)
 
-# ---------- 5. Service Worker 动态生成（不占地方）----------
-@app.get("/sw.js")
-def serve_sw():
-    sw_code = """
-self.addEventListener('push', function(e) {
-    const data = e.data ? e.data.json() : {};
-    e.waitUntil(self.registration.showNotification(
-        data.title || 'AQI Alert',
-        { body: data.body || 'Check your dashboard.' }
-    ));
+
+# -----------------------------------------------------------------------------
+# 8.3  SERVICE WORKER AND API
+# -----------------------------------------------------------------------------
+# The service worker is a tiny script the browser keeps running in the background.
+# It receives the push and shows the notification, even if the website is closed.
+SERVICE_WORKER_JS = r"""
+self.addEventListener("push", function (event) {
+  var data = {};
+  try { data = event.data.json(); } catch (e) {}
+  event.waitUntil(self.registration.showNotification(data.title || "Air quality alert", {
+    body: data.body || "",
+    data: { url: data.url || "/" }
+  }));
+});
+
+self.addEventListener("notificationclick", function (event) {
+  event.notification.close();
+  var url = (event.notification.data && event.notification.data.url) || "/";
+  event.waitUntil(clients.openWindow(url));
 });
 """
-    return HTMLResponse(sw_code, media_type="application/javascript")
 
 
-# ---------- 6. 暗色主题 CSS 注入（仅当你的 HTML 里还没有）----------
-THEME_CSS = """
-:root {
-    --bg-body: #eef2f7; --bg-card: #ffffff;
-    --text-main: #1f2d3d; --text-muted: #667; --border: #d0d8e3;
-}
-[data-theme="dark"] {
-    --bg-body: #0f172a; --bg-card: #1e293b;
-    --text-main: #f1f5f9; --text-muted: #94a3b8; --border: #334155;
-}
-body { background: var(--bg-body) !important; color: var(--text-main) !important; transition: 0.3s; }
-.card, .metric, .suggestion { background: var(--bg-card) !important; color: var(--text-main) !important; }
+@app.get("/sw.js")
+def service_worker():
+    # Must be served from the site root so it can control the whole site.
+    return HTMLResponse(SERVICE_WORKER_JS, media_type="application/javascript",
+                        headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/push-key")
+def push_key():
+    if not (VAPID_PRIVATE_KEY and VAPID_PUBLIC_KEY):
+        return api_error("Notifications are not set up on the server yet.", 503)
+    return {"key": VAPID_PUBLIC_KEY}
+
+
+@app.post("/api/push-subscribe")
+async def push_subscribe(data: dict):
+    if not (VAPID_PRIVATE_KEY and VAPID_PUBLIC_KEY):
+        return api_error("Notifications are not set up on the server yet.", 503)
+
+    # ---- check what the browser sent ----
+    sub = data.get("subscription") or {}
+    keys = sub.get("keys") or {}
+    endpoint, p256dh, auth = str(sub.get("endpoint", "")), str(keys.get("p256dh", "")), str(keys.get("auth", ""))
+    if not push_endpoint_ok(endpoint) or not p256dh or not auth or len(p256dh) > 200 or len(auth) > 100:
+        return api_error("This browser sent an invalid notification subscription.", 400)
+
+    try:
+        threshold = int(data.get("threshold"))
+    except (TypeError, ValueError):
+        return api_error("Please choose an AQI level.", 400)
+    if not (10 <= threshold <= 500 and threshold % 10 == 0):
+        return api_error("Choose an AQI level from 10 to 500 in steps of 10.", 400)
+
+    lat = parse_coordinate(str(data.get("latitude") or ""), -90, 90)
+    lon = parse_coordinate(str(data.get("longitude") or ""), -180, 180)
+    if lat is not None and lon is not None:
+        if not (6 <= lat <= 38 and 67 <= lon <= 98):
+            return api_error("Alerts currently work for places in India only.", 400)
+        place_name = "your location"
+    else:
+        match = next((p for p in PLACES if p[0] == data.get("place")), None)
+        if not match:
+            return api_error("Please choose a place.", 400)
+        place_name, lat, lon = match[0], match[1], match[2]
+
+    # ---- save (or update, if this browser already subscribed) ----
+    now = datetime.now(IST).isoformat(timespec="seconds")
+    existing = db_run("SELECT id FROM push_subscriptions WHERE endpoint = ?", (endpoint,), "one")
+    if existing:
+        db_run("""UPDATE push_subscriptions SET p256dh = ?, auth = ?, place_name = ?, latitude = ?,
+                  longitude = ?, threshold = ?, active = 1, last_state = 'below' WHERE id = ?""",
+               (p256dh, auth, place_name, lat, lon, threshold, existing["id"]))
+    else:
+        db_run("""INSERT INTO push_subscriptions
+                  (endpoint, p256dh, auth, place_name, latitude, longitude, threshold, created_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+               (endpoint, p256dh, auth, place_name, lat, lon, threshold, now))
+
+    # Send one notification right away so the person sees that it works.
+    result = await send_push(endpoint, p256dh, auth, "Alerts are on",
+                             f"We will notify you when the AQI in {place_name} reaches {threshold}.")
+    if result == "gone":
+        return api_error("The browser refused notifications. Please allow them and try again.", 400)
+    return {"ok": True}
+
+
+@app.post("/api/push-unsubscribe")
+async def push_unsubscribe(data: dict):
+    endpoint = str(data.get("endpoint", ""))
+    db_run("UPDATE push_subscriptions SET active = 0 WHERE endpoint = ?", (endpoint,))
+    return {"ok": True}
+
+
+# -----------------------------------------------------------------------------
+# 8.4  THE SCHEDULED CHECK (same address as before, now checks everything)
+# -----------------------------------------------------------------------------
+async def check_push_alerts():
+    subs = db_run("SELECT * FROM push_subscriptions WHERE active = 1", (), "all")
+    if not subs:
+        return {"checked": 0, "sent": 0}
+
+    now = datetime.now(IST)
+    keys = sorted({(round(s["latitude"], 2), round(s["longitude"], 2)) for s in subs})
+    currents = await fetch_current_many(keys)
+    summaries = {k: current_to_summary(c) for k, c in zip(keys, currents)}
+
+    sent = 0
+    for sub in subs:
+        data = summaries.get((round(sub["latitude"], 2), round(sub["longitude"], 2)))
+        if not data:
+            continue
+        above = data["aqi"] >= sub["threshold"]
+
+        should_send = False
+        if above:
+            if sub["last_state"] != "above":
+                should_send = True                                 # just crossed the level
+            elif sub["last_alert_at"]:
+                should_send = (now - datetime.fromisoformat(sub["last_alert_at"])) >= timedelta(hours=24)
+
+        if should_send:
+            title = f"AQI {data['aqi']} ({category_for(data['aqi'])}) in {sub['place_name']}"
+            body = build_alert_message(sub["place_name"], data["aqi"], data["pm25"], data["pm10"])
+            result = await send_push(sub["endpoint"], sub["p256dh"], sub["auth"], title, body)
+            if result == "ok":
+                sent += 1
+                db_run("UPDATE push_subscriptions SET last_state = 'above', last_alert_at = ? WHERE id = ?",
+                       (now.isoformat(timespec="seconds"), sub["id"]))
+            elif result == "gone":
+                db_run("UPDATE push_subscriptions SET active = 0 WHERE id = ?", (sub["id"],))
+        else:
+            new_state = "above" if above else "below"
+            if new_state != sub["last_state"]:
+                db_run("UPDATE push_subscriptions SET last_state = ? WHERE id = ?", (new_state, sub["id"]))
+
+    return {"checked": len(subs), "sent": sent}
+
+
+@app.get("/cron/check-alerts")
+async def cron_check_everything(key: str = ""):
+    if not cron_allowed(key):
+        return JSONResponse({"error": True, "message": "Not allowed."}, status_code=403)
+    older = await cron_check_alerts(key)       # Telegram/SMS from Part 6 (harmless if unused)
+    return {"push": await check_push_alerts(), "telegram_sms": older}
+
+
+# -----------------------------------------------------------------------------
+# 8.5  THE ALERTS PAGE  (GET /alerts)
+# -----------------------------------------------------------------------------
+def push_page_body() -> str:
+    options = "".join(f'<option value="{html.escape(p[0])}">{html.escape(p[0])}</option>' for p in PLACES)
+    thresholds = "".join(f'<option value="{t}"{" selected" if t == 150 else ""}>{t}</option>'
+                         for t in range(10, 501, 10))
+    return (
+        """
+<h1>Air quality alerts</h1>
+<div class="note">Get a notification on this device when the air quality in your area reaches the AQI level you choose.
+No account and no phone number needed. Alerts are general guidance, not medical advice.</div>
+
+<section class="card">
+  <label for="place">Place</label>
+  <select id="place">
+    <option value="Bengaluru">Choose a place...</option>
+    """
+        + options
+        + """
+  </select>
+  <button type="button" class="secondary" id="gpsBtn">Use my current location instead</button>
+  <div class="hint" id="gpsStatus"></div>
+
+  <label for="threshold">Notify me when AQI reaches <span class="hint">(10 to 500, in steps of 10)</span></label>
+  <select id="threshold">"""
+        + thresholds
+        + """</select>
+  <div class="hint">The AQI scale ends at 500, so higher values could never trigger.</div>
+
+  <button type="button" id="onBtn" style="margin-top:20px">Turn on notifications</button>
+  <button type="button" class="secondary" id="offBtn" hidden style="margin-left:8px">Turn off</button>
+  <p id="status" class="small-note"></p>
+</section>
+
+<section class="card">
+  <h2>What the notifications look like</h2>
+  <div class="msg-example"><strong>AQI 62 (Moderate) in Majestic</strong><br>Fine for most people. Very sensitive people should go easy on long outdoor exertion. PM2.5 24 ug/m3, 1.6x the WHO 24h guideline.</div>
+  <div class="msg-example"><strong>AQI 312 (Severe) in Delhi</strong><br>Stay indoors and skip outdoor exercise. Wear an N95 mask if you must go out. Run an air purifier. PM2.5 190 ug/m3, 12.7x the WHO 24h guideline.</div>
+  <p class="small-note">Notifications reach only the browser and device where you turned them on. On iPhone, first tap Share, then "Add to Home Screen", and open the site from there.</p>
+</section>
+
+<script>
+(function () {
+  var lat = "", lon = "";
+  var statusEl = document.getElementById("status");
+  var onBtn = document.getElementById("onBtn"), offBtn = document.getElementById("offBtn");
+
+  function say(text) { statusEl.textContent = text; }
+
+  // The browser needs the server's public key in a special number format.
+  function keyToBytes(base64url) {
+    var pad = "=".repeat((4 - base64url.length % 4) % 4);
+    var raw = atob((base64url + pad).replace(/-/g, "+").replace(/_/g, "/"));
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+
+  var supported = ("serviceWorker" in navigator) && ("PushManager" in window) && ("Notification" in window);
+  if (!supported) {
+    onBtn.disabled = true;
+    say("This browser does not support notifications. On iPhone, add the site to your Home Screen first. Otherwise try Chrome, Edge, Firefox or Safari.");
+  }
+
+  document.getElementById("gpsBtn").addEventListener("click", function () {
+    var s = document.getElementById("gpsStatus");
+    if (!navigator.geolocation) { s.textContent = "Your browser cannot share location."; return; }
+    s.textContent = "Getting location...";
+    navigator.geolocation.getCurrentPosition(function (pos) {
+      lat = pos.coords.latitude.toFixed(5); lon = pos.coords.longitude.toFixed(5);
+      s.textContent = "Using your current location (the place list is ignored).";
+    }, function () { s.textContent = "Could not get location. Please choose a place from the list."; });
+  });
+
+  onBtn.addEventListener("click", async function () {
+    try {
+      onBtn.disabled = true; say("Setting up...");
+      var reg = await navigator.serviceWorker.register("/sw.js");
+      await navigator.serviceWorker.ready;
+
+      var permission = await Notification.requestPermission();
+      if (permission !== "granted") { say("Notifications are blocked. Allow them in your browser's site settings, then try again."); onBtn.disabled = false; return; }
+
+      var keyResponse = await fetch("/api/push-key");
+      var keyData = await keyResponse.json();
+      if (keyData.error) { say(keyData.message); onBtn.disabled = false; return; }
+
+      var sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyToBytes(keyData.key) });
+      }
+
+      var response = await fetch("/api/push-subscribe", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          subscription: sub.toJSON(),
+          place: document.getElementById("place").value,
+          latitude: lat, longitude: lon,
+          threshold: Number(document.getElementById("threshold").value)
+        })
+      });
+      var result = await response.json();
+      if (result.error) { say(result.message); onBtn.disabled = false; return; }
+
+      say("Done. You should see a notification now. We will notify you when the level is reached.");
+      onBtn.textContent = "Update my alert"; onBtn.disabled = false; offBtn.hidden = false;
+    } catch (err) {
+      say("Something went wrong: " + err.message);
+      onBtn.disabled = false;
+    }
+  });
+
+  offBtn.addEventListener("click", async function () {
+    var reg = await navigator.serviceWorker.getRegistration("/sw.js");
+    var sub = reg && await reg.pushManager.getSubscription();
+    if (sub) {
+      await fetch("/api/push-unsubscribe", { method: "POST", headers: { "Content-Type": "application/json" },
+                                             body: JSON.stringify({ endpoint: sub.endpoint }) });
+      await sub.unsubscribe();
+    }
+    offBtn.hidden = true; onBtn.textContent = "Turn on notifications"; say("Notifications turned off.");
+  });
+
+  // If this browser already has an alert, show the "Turn off" button.
+  if (supported) {
+    navigator.serviceWorker.getRegistration("/sw.js").then(function (reg) {
+      return reg && reg.pushManager.getSubscription();
+    }).then(function (sub) {
+      if (sub) { offBtn.hidden = false; onBtn.textContent = "Update my alert"; say("Notifications are on for this device."); }
+    });
+  }
+})();
+</script>
 """
+    )
+
+
+@app.get("/alerts", response_class=HTMLResponse)
+def alerts_page_v2():
+    return HTMLResponse(page("Alerts", "alerts", push_page_body()))
+
+
