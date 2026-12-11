@@ -4,3 +4,4 @@ httpx
 python-multipart
 python-dotenv
 pywebpush
+psycopg[binary]
