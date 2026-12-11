@@ -2534,6 +2534,99 @@ No account and no phone number needed. Alerts are general guidance, not medical 
 
 @app.get("/alerts", response_class=HTMLResponse)
 def alerts_page_v2():
+  # =============================================================================
+# PART 9: PERMANENT DATABASE  (PASTE AT THE VERY BOTTOM OF main.py, ONCE)
+# =============================================================================
+# PROBLEM: Render's free plan erases files (including our SQLite database) every
+# time the app restarts or wakes up. So complaints and alert subscriptions vanish.
+#
+# FIX: use a free online database (Postgres, for example from neon.tech).
+# Put its address in Render as  DATABASE_URL.
+#   - If DATABASE_URL is set  -> everything is saved in that online database.
+#   - If it is NOT set        -> the app keeps using local SQLite as before.
+#
+# This block makes the existing code talk to Postgres WITHOUT changing it:
+# it replaces the name `sqlite3` with a small adapter that turns our SQL into
+# Postgres SQL. Needs  psycopg[binary]  in requirements.txt.
+#
+# LIMIT: only the complaint TEXT and the subscriptions are saved permanently.
+# Uploaded photos/videos are still saved as files, and files are erased on the
+# free plan. (A file-storage service would be needed to keep them.)
+
+DATABASE_URL = os.getenv("DATABASE_URL") or ""
+
+
+def to_postgres_sql(sql: str) -> str:
+    """Turn the SQLite-style SQL we wrote into Postgres-style SQL."""
+    sql = sql.replace("?", "%s")                                   # placeholders
+    sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
+    sql = re.sub(r"\bREAL\b", "DOUBLE PRECISION", sql)             # keep full decimal precision
+    return sql
+
+
+if DATABASE_URL:
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+    except ImportError:
+        raise RuntimeError("DATABASE_URL is set but 'psycopg[binary]' is missing. "
+                           "Add psycopg[binary] to requirements.txt.")
+
+    class _PgCursor:
+        """Looks like a SQLite cursor (has .lastrowid, .fetchone, .fetchall)."""
+        def __init__(self, cursor, lastrowid=None):
+            self._cursor = cursor
+            self.lastrowid = lastrowid
+
+        def fetchone(self):
+            return self._cursor.fetchone()
+
+        def fetchall(self):
+            return self._cursor.fetchall()
+
+    class _PgConnection:
+        """Looks like a SQLite connection (has .execute, .commit, .close)."""
+        def __init__(self, url):
+            self.row_factory = None                                # ignored, rows are dicts already
+            self._conn = psycopg.connect(url, row_factory=dict_row)
+
+        def execute(self, sql, params=()):
+            sql = to_postgres_sql(sql)
+            is_insert = sql.lstrip().upper().startswith("INSERT")
+            if is_insert:                                          # Postgres gives the new id like this
+                sql = sql.rstrip().rstrip(";") + " RETURNING id"
+            cursor = self._conn.execute(sql, params)
+            new_id = cursor.fetchone()["id"] if is_insert else None
+            return _PgCursor(cursor, new_id)
+
+        def commit(self):
+            self._conn.commit()
+
+        def close(self):
+            self._conn.close()
+
+    class _PostgresInsteadOfSqlite:
+        """Stands in for the sqlite3 module: sqlite3.connect(...) now opens Postgres."""
+        Row = None
+        Error = psycopg.Error
+
+        @staticmethod
+        def connect(*args, **kwargs):
+            return _PgConnection(DATABASE_URL)
+
+    sqlite3 = _PostgresInsteadOfSqlite      # every existing sqlite3.connect(...) call now uses Postgres
+
+
+@app.get("/api/db-check")
+def db_check():
+    """Open this address to see which database is in use and how many complaints are saved."""
+    try:
+        row = db_run("SELECT COUNT(*) AS n FROM complaints", (), "one")
+        return {"database": "postgres (permanent)" if DATABASE_URL else "sqlite (erased on restart)",
+                "complaints_saved": row["n"]}
+    except Exception as error:
+        print("db-check failed:", error)
+        return api_error("The database could not be reached. Check DATABASE_URL in Render.", 500)
     return HTMLResponse(page("Alerts", "alerts", push_page_body()))
 
 
